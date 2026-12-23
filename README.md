@@ -49,9 +49,9 @@ in - Input - [ oversampled 1x / 2x / 4x                                         
 
   | Oversampling | Guard off | Guard on |
   |---|---|---|
-  | Eco 1x | 0 | 79 samples |
-  | 2x (default) | 63 | 142 samples |
-  | 4x | 71 | 150 samples |
+  | Eco 1x | 0 | 95 samples |
+  | 2x (default) | 63 | 158 samples |
+  | 4x | 71 | 166 samples |
 
   The Guard's 1.5 ms look-ahead scales with the sample rate; the oversampling figures don't.
 - The crossover is a 24 dB/oct Linkwitz-Riley: its bands sum perfectly flat in level, with phase rotation around the crossover points. Dry, parallel and Delta paths get the same rotation, so blending doesn't hollow the sound out. Only Bypass is the untouched original. There is no linear-phase mode in this version.

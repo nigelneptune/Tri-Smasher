@@ -1,14 +1,15 @@
 #pragma once
-#include "DspCore.h"
+#include "Oversampler.h"
 
 namespace Smash::dsp
 {
-/** Look-ahead limiter driven by the 4x interpolated (inter-sample) peak.
+/** Look-ahead limiter driven by the 8x interpolated (inter-sample) peak.
     Sliding minimum + moving average: the gain has always arrived before the peak does. */
 class PeakGuard
 {
 public:
-    static constexpr int kTaps = 16, kPhases = 4;                       // detector looks 7..8 samples back
+    static constexpr int kTaps = 48, kPhases = 8;                       // detector looks 23..24 samples back.
+    // Clipped material is loud right up to Nyquist: 4x detection can miss 0.6 dB there, 8x at most 0.15 dB.
     static int lookahead (double fs) noexcept { return (int) std::lround (0.0015 * fs); }
     static int latency (double fs) noexcept   { return lookahead (fs) + kTaps / 2 - 1; }
 
@@ -21,7 +22,7 @@ public:
             double sum = 0.0;
             for (int k = 0; k < kTaps; ++k)
             {
-                // Taps run newest to oldest; the target sits p/4 of the way from sample n-8 to n-7.
+                // Taps run newest to oldest; the target sits p/8 of the way from sample n-24 to n-23.
                 const double d = (double) k - (kTaps / 2 - (double) p / kPhases);
                 const double w = 0.5 + 0.5 * std::cos (3.14159265358979 * d / (kTaps / 2 + 0.5));
                 fir[(size_t) p][(size_t) k] = (float) (std::sin (3.14159265358979 * d) / (3.14159265358979 * d) * w);
@@ -30,6 +31,7 @@ public:
             for (auto& c : fir[(size_t) p]) c = (float) (c / sum);
         }
         for (auto& l : lines) l.prepare (latency (fs) + kTaps + 4);
+        for (auto& h : hist) h.prepare (kTaps);
         minValue.assign ((size_t) (W + 2), 1.f); minTime.assign ((size_t) (W + 2), 0);
         box.assign ((size_t) W, 1.f);
         reset();
@@ -38,6 +40,7 @@ public:
     void reset() noexcept
     {
         for (auto& l : lines) l.clear();
+        for (auto& h : hist) h.clear();
         head = tail = size = 0; time = 0; held = 1.f; gain = 1.f;
         std::fill (box.begin(), box.end(), 1.f);
         boxPos = 0; boxSum = (double) W;
@@ -45,17 +48,20 @@ public:
 
     void process (float& l, float& r, float ceiling) noexcept
     {
-        lines[0].push (l); lines[1].push (r);
-        const float target = ceiling * 0.972f;                          // 0.25 dB for what 4x detection can miss
+        lines[0].push (l); lines[1].push (r); hist[0].push (l); hist[1].push (r);
+        const float target = ceiling * 0.972f;                          // 0.25 dB for what the detector can miss
         float pk = 0.f;
-        for (auto& line : lines)
+        for (size_t c = 0; c < 2; ++c)
         {
-            pk = std::max ({ pk, std::abs (line.readInt (kTaps / 2 - 1)), std::abs (line.readInt (kTaps / 2)) });
+            pk = std::max ({ pk, std::abs (hist[c].data()[kTaps / 2 - 1]), std::abs (hist[c].data()[kTaps / 2]) });
             for (size_t p = 1; p < (size_t) kPhases; ++p)
             {
-                float s = 0.f;
-                for (int k = 0; k < kTaps; ++k) s += fir[p][(size_t) k] * line.readInt (k);
-                pk = std::max (pk, std::abs (s));
+                alignas (16) float s[4] = {};                       // four lanes, so the compiler can vectorise it
+                const float* h = hist[c].data();
+                const float* f = fir[p].data();
+                for (int k = 0; k < kTaps; k += 4)
+                    for (int j = 0; j < 4; ++j) s[j] += f[k + j] * h[k + j];
+                pk = std::max (pk, std::abs (s[0] + s[1] + s[2] + s[3]));
             }
         }
         const float want = pk > target ? target / pk : 1.f;
@@ -83,6 +89,7 @@ public:
 private:
     std::array<std::array<float, kTaps>, kPhases> fir {};
     std::array<DelayLine, 2> lines;
+    std::array<History, 2> hist;
     std::vector<float> minValue, box;
     std::vector<int64_t> minTime;
     int W = 64, head = 0, tail = 0, size = 0, boxPos = 0;
