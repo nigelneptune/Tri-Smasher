@@ -1,0 +1,191 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.4-trismasher-windows
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build VST3, Standalone and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = & cmake --build build --config Release --target NeptuneTriSmasher_VST3 NeptuneTriSmasher_Standalone TriSmasherDspTest TriSmasherPluginTest --parallel 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $log | Select-Object -Last 40 | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) {
+            $log | Select-String -Pattern ': (fatal )?error |error LNK|unresolved external' | Select-Object -First 12 |
+              ForEach-Object { Write-Output "::error title=build::$($_.Line.Trim())" }
+            exit 1
+          }
+
+      - name: Engine and plugin tests (run side by side)
+        shell: pwsh
+        run: |
+          $dsp = (Get-ChildItem build -Recurse -Filter TriSmasherDspTest.exe | Select-Object -First 1).FullName
+          $plg = (Get-ChildItem build -Recurse -Filter TriSmasherPluginTest.exe | Select-Object -First 1).FullName
+          $a = Start-Process $dsp -RedirectStandardOutput dsp.log -NoNewWindow -PassThru
+          $b = Start-Process $plg -ArgumentList snapshots -RedirectStandardOutput plugin.log -NoNewWindow -PassThru
+          $null = $a.Handle; $null = $b.Handle      # keeps ExitCode readable
+          $a.WaitForExit(); $b.WaitForExit()
+          Get-Content dsp.log, plugin.log
+          # GitHub shows at most 10 annotations per step, so send several failures in each.
+          $fails = @(Get-Content dsp.log, plugin.log | Select-String -Pattern '^FAIL|differs:' | ForEach-Object { ($_.Line -replace '\s+', ' ') })
+          for ($i = 0; $i -lt $fails.Count; $i += 6) { Write-Output ("::error title=test::" + ($fails[$i..([Math]::Min($i + 5, $fails.Count - 1))] -join ' || ')) }
+          foreach ($t in @(@('DSP', $a.ExitCode, 'dsp.log'), @('PLUGIN', $b.ExitCode, 'plugin.log'))) {
+            if ($t[1] -ne 0 -or -not (Select-String -Path $t[2] -Pattern "ALL $($t[0]) TESTS PASSED" -Quiet)) { Write-Output "::error title=test::$($t[0]) tests failed (exit $($t[1]))"; $bad = $true }
+          }
+          if ($bad) { exit 1 }
+
+      - name: Validate VST3 with pluginval
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $vst3 = Get-ChildItem build -Recurse -Directory -Filter "Tri-Smasher.vst3" | Select-Object -First 1
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = & ./pluginval/pluginval.exe --strictness-level 8 --validate-in-process --timeout-ms 300000 $vst3.FullName 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $log | Out-File pluginval.log
+          $log | Select-Object -Last 25
+          if ($code -ne 0 -or -not ($log | Select-String -SimpleMatch 'SUCCESS' -Quiet)) {
+            $log | Select-String -Pattern '!!!|FAILED|failed|assert' | Select-Object -First 8 | ForEach-Object { Write-Output "::error title=pluginval::$($_.Line.Trim())" }
+            exit 1
+          }
+
+      - name: Collect
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, reports | Out-Null
+          Get-ChildItem build -Recurse -Directory -Filter "Tri-Smasher.vst3" | Select-Object -First 1 | Copy-Item -Destination dist -Recurse
+          Get-ChildItem build -Recurse -Filter "Tri-Smasher.exe" | Select-Object -First 1 | Copy-Item -Destination dist
+          Copy-Item README.md, CHANGELOG.md, docs/INSTALL.txt dist
+          foreach ($f in 'dsp.log', 'plugin.log', 'pluginval.log', 'snapshots') { if (Test-Path $f) { Copy-Item $f reports -Recurse } }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: Tri-Smasher-Windows, path: dist }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: reports, path: reports }
+
+  macos:
+    runs-on: macos-15-intel     # output is still a universal binary
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.4-trismasher-macos
+
+      - name: Configure (universal)
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build AU, VST3 and tests
+        run: cmake --build build --config Release --target NeptuneTriSmasher_AU NeptuneTriSmasher_VST3 TriSmasherDspTest TriSmasherPluginTest -- -quiet
+
+      - name: Tests (run side by side)
+        run: |
+          # Only the finished programs: Xcode also leaves single-architecture copies in its intermediates.
+          pick() { find build -type f -name "$1" -perm -111 -not -path '*Objects-normal*' | head -n 1; }
+          DSP=$(pick TriSmasherDspTest); PLG=$(pick TriSmasherPluginTest)
+          find build -type f -name 'TriSmasher*Test' -perm -111
+          "$DSP" > dsp.log 2> dsp.err & A=$!
+          "$PLG" > plugin.log 2> plugin.err & B=$!
+          RA=0; RB=0; wait $A || RA=$?; wait $B || RB=$?
+          cat dsp.log dsp.err plugin.log plugin.err
+          { grep -ahE '^FAIL|differs:' dsp.log plugin.log || true; } | tr -s ' ' | head -n 40 | paste -sd '~' - | sed 's/~/ || /g' > fails.txt
+          if [ -s fails.txt ]; then echo "::error title=test::$(cat fails.txt)"; fi
+          brief() { tail -n 6 "$1" | tr '\n' '~' | sed 's/~/ | /g'; }
+          if [ $RA -ne 0 ]; then echo "::error title=test::DSP tests failed (exit $RA), output: $(brief dsp.log) errors: $(brief dsp.err)"; fi
+          if [ $RB -ne 0 ]; then
+            echo "::error title=test::PLUGIN tests failed (exit $RB) $PLG, output: $(brief plugin.log) errors: $(brief plugin.err)"
+            if [ ! -s plugin.log ]; then      # died before the first check: does it also do that on its own?
+              RC=0; "$PLG" > again.log 2> again.err || RC=$?
+              echo "::error title=test::on its own: exit $RC, output: $(brief again.log) errors: $(brief again.err)"
+            fi
+          fi
+          [ $RA -eq 0 ] && [ $RB -eq 0 ]
+
+      - name: auval
+        if: ${{ !cancelled() }}      # one run should report everything; a failed test still fails the job
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$(find build -type d -name 'Tri-Smasher.component' | head -n 1)" ~/Library/Audio/Plug-Ins/Components/
+          codesign --force --deep -s - ~/Library/Audio/Plug-Ins/Components/Tri-Smasher.component
+          killall -9 AudioComponentRegistrar || true
+          sleep 2
+          R=0; auval -strict -v aumf TrSm Nptn > auval.log 2>&1 || R=$?
+          cat auval.log
+          if [ $R -ne 0 ]; then
+            { grep -E 'ERROR|FAIL|FATAL' auval.log || tail -n 5 auval.log; } | head -n 6 | while read -r l; do echo "::error title=auval::$l"; done
+            exit 1
+          fi
+
+      - name: Collect
+        run: |
+          mkdir dist
+          cp -R "$(find build -type d -name 'Tri-Smasher.component' | head -n 1)" dist/
+          cp -R "$(find build -type d -name 'Tri-Smasher.vst3' | head -n 1)" dist/
+          cp README.md CHANGELOG.md docs/INSTALL.txt dist/
+          cd dist && zip -qry ../Tri-Smasher-macOS.zip .
+
+      - uses: actions/upload-artifact@v4
+        with: { name: Tri-Smasher-macOS, path: Tri-Smasher-macOS.zip }
+
+  # Version tags only: each platform is attached to the GitHub Release once its own checks pass.
+  release-windows:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: Tri-Smasher-Windows, path: win }
+      - run: |
+          test -d win/Tri-Smasher.vst3 && test -f win/Tri-Smasher.exe
+          ZIP="$PWD/Tri-Smasher-${TAG}-Windows-VST3.zip"
+          (cd win && zip -qry "$ZIP" .)
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "Tri-Smasher $TAG" --notes "Windows 64-bit: VST3 and standalone. See INSTALL.txt in the zip. The macOS version is added here once it passes its tests."
+          gh release upload "$TAG" "$ZIP" --clobber
+
+  release-macos:
+    needs: [ macos, release-windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: Tri-Smasher-macOS, path: mac }
+      - run: |
+          mv mac/Tri-Smasher-macOS.zip "Tri-Smasher-${TAG}-macOS-AU-VST3.zip"
+          gh release upload "$TAG" "Tri-Smasher-${TAG}-macOS-AU-VST3.zip" --clobber
